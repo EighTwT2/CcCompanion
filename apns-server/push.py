@@ -293,6 +293,22 @@ class ServerState:
         self.allowed_ips: list[str] = list(server_cfg.get("allowed_ips", []) or [])
         self.default_session: str = server_cfg.get("default_session", "cc")
 
+        # home-mcp integration
+        home_mcp_cfg = config.get('home_mcp', {})
+        self.home_mcp_enabled: bool = bool(home_mcp_cfg.get('enabled', False))
+        self.home_mcp_api_url: str = home_mcp_cfg.get('api_url', '').rstrip('/')
+        self.home_mcp_timeout: int = int(home_mcp_cfg.get('timeout_seconds', 120))
+        self.home_mcp_fallback_to_tmux: bool = bool(home_mcp_cfg.get('fallback_to_tmux', True))
+        key_file = home_mcp_cfg.get('api_key_file', '')
+        if key_file:
+            try:
+                self.home_mcp_api_key = Path(key_file).expanduser().read_text().strip()
+            except Exception:
+                self.home_mcp_api_key = ''
+        else:
+            self.home_mcp_api_key = home_mcp_cfg.get('api_key', '')
+        # end home-mcp
+
         if self.apns_enabled:
             self.jwt = APNsJWT(
                 p8_path=self.p8_path,
@@ -3084,26 +3100,10 @@ class PushHandler(BaseHTTPRequestHandler):
         except Exception as e:
             self._send_json(500, {"ok": False, "error": str(e)})
 
-    def _handle_chat_send(self, body: dict[str, Any]):
-        """iPhone 发消息进来 → 写 user 条 + 调 bus_send.py 注入主 session"""
-        text = body.get("text", "").strip()
-        quoted_ts = body.get("quoted_ts") or None
-        location = body.get("location") or None
-        if not text and not location:
-            self._send_json(400, {"error": "text or location required"})
-            return
-        # 写 user 历史
-        rec = self.state.chat.append(
-            role="user",
-            text=text,
-            source="ios-app",
-            quoted_ts=quoted_ts,
-            location=location,
-        )
-        # 包 quote 进注入文本 (主 session 收到 channel tag 内含 quote 上下文 + 时间戳跟 wechat 一致)
+    def _build_injected_text(self, text: str, rec: dict[str, Any]) -> str:
+        """Build the injected text string for tmux (extracted from _handle_chat_send)."""
         from datetime import datetime as _dt
         ts_prefix = "[" + _dt.now().strftime("%Y-%m-%d %H:%M:%S") + "]"
-        # TTS 模式 hint — 让 chain 看到自动带标点
         tts_hint = ""
         if self.state.settings.get("tts_enabled"):
             tts_hint = "[语音模式 这一条带标点回复]\n"
@@ -3121,24 +3121,172 @@ class PushHandler(BaseHTTPRequestHandler):
                 injected = f"{ts_prefix} {tts_hint}[引用 \"{rec['quoted_text']}\"]\n{loc_str}"
                 if text:
                     injected = f"{injected}\n{text}"
-        # set typing — Cc 收到 message 在 thinking
+        return injected
+
+    def _push_assistant_async(self, push_text: str):
+        """Push assistant reply via Live Activity + notification banner (async thread).
+        Copied from _handle_chat_append _async_side_effects closure."""
+        push_text_snap = push_text
+        active_tokens_snapshot = self.state.tokens.all_active()
+        snap_tasks = self.state.tasks.snapshot() if active_tokens_snapshot else None
+
+        def _do_push():
+            try:
+                if active_tokens_snapshot and self.state.apns_enabled:
+                    cs: dict[str, Any] = {
+                        "status": "spoke",
+                        "lastMessagePreview": push_text_snap[:200],
+                        "sourceChannel": "iPhone",
+                        "unreadCount": 0,
+                    }
+                    active_task = (snap_tasks or {}).get("active")
+                    if active_task:
+                        total = max(int(active_task["total"]), 1)
+                        current = int(active_task["current"])
+                        cs["taskTitle"] = active_task["title"]
+                        cs["taskCurrent"] = current
+                        cs["taskTotal"] = total
+                        cs["taskProgress"] = current / total
+                        if active_task.get("step"):
+                            cs["taskStep"] = str(active_task["step"])[:80]
+                    push_kwargs: dict[str, Any] = {"event": "update", "content_state": cs}
+                    if push_text_snap:
+                        push_kwargs["alert_title"] = self.state.device_tokens.default_ai_name()
+                        push_kwargs["alert_body"] = push_text_snap[:120]
+                    for tok in active_tokens_snapshot:
+                        try:
+                            self.state.client.push_live_activity(
+                                push_token=tok.token,
+                                **push_kwargs,
+                            )
+                        except Exception:
+                            pass
+                if push_text_snap and not push_text_snap.startswith("[op]"):
+                    self._send_chat_notification(
+                        self.state.device_tokens.default_ai_name(),
+                        push_text_snap[:80],
+                    )
+            except Exception as e:
+                logger.exception("async push error: %s", e)
+
+        threading.Thread(target=_do_push, daemon=True).start()
+
+    def _run_home_mcp_chat_async(self, injected: str, user_rec: dict[str, Any]):
+        """Background thread: call home-mcp SSE with injected text (quote/location/TTS),
+        write assistant, push APNs. On failure, fallback to tmux inject."""
+        import httpx
+
+        payload = {"session_id": self.state.active_session, "message": injected}
+        assistant_reply = ""
+        done_session_id = None
+
+        try:
+            with httpx.Client(timeout=self.state.home_mcp_timeout) as client:
+                with client.stream(
+                    "POST",
+                    f"{self.state.home_mcp_api_url}/chat/send",
+                    json=payload,
+                    headers={
+                        "Authorization": f"Bearer {self.state.home_mcp_api_key}",
+                        "Content-Type": "application/json",
+                        "Accept": "text/event-stream",
+                    },
+                ) as response:
+                    if response.status_code != 200:
+                        raise Exception(f"home-mcp HTTP {response.status_code}")
+
+                    for line in response.iter_lines():
+                        if not line.startswith("data: "):
+                            continue
+                        data = json.loads(line[6:])
+                        ev_type = data.get("type")
+
+                        if ev_type == "text":
+                            assistant_reply += data.get("text", "")
+                        elif ev_type == "done":
+                            done_session_id = data.get("session_id")
+                            if done_session_id:
+                                self.state.active_session = done_session_id
+                                _persist_active_session(self.state)
+                            break
+                        elif ev_type == "error":
+                            raise Exception(data.get("error", "home-mcp SSE error"))
+
+            if assistant_reply.strip():
+                if assistant_reply.strip() == ".":
+                    self.state.typing_state = {"is_typing": False, "since": None}
+                    return  # keepalive ping, no push, no history
+                assistant_rec = self.state.chat.append(
+                    role="assistant",
+                    text=assistant_reply,
+                    source="home-mcp",
+                )
+                self.state.typing_state = {"is_typing": False, "since": assistant_rec["ts"]}
+                self._push_assistant_async(assistant_reply)
+            else:
+                # empty reply — clear typing so iOS doesn't spin forever
+                self.state.typing_state = {"is_typing": False, "since": None}
+
+        except Exception as e:
+            logger.error("home-mcp async failed: %s", e)
+            tmux_fallback_ok = False
+            if self.state.home_mcp_fallback_to_tmux:
+                logger.warning("falling back to tmux inject for: %s", injected[:80])
+                try:
+                    target = (self.state.active_session or self.state.default_session).strip()
+                    ok, err = self._inject_to_session(target, injected, source="ios-app", sender="iphone")
+                    if not ok:
+                        logger.error("tmux fallback inject failed: %s", err)
+                    else:
+                        tmux_fallback_ok = True
+                except Exception as fe:
+                    logger.exception("tmux fallback also failed: %s", fe)
+            if not tmux_fallback_ok:
+                # only close typing if we are NOT handing off to the tmux stop-hook
+                self.state.typing_state = {"is_typing": False, "since": None}
+
+    def _handle_chat_send(self, body: dict[str, Any]):
+        """iPhone sends message -> write user record, then dispatch to home-mcp or tmux."""
+        text = body.get("text", "").strip()
+        quoted_ts = body.get("quoted_ts") or None
+        location = body.get("location") or None
+        if not text and not location:
+            self._send_json(400, {"error": "text or location required"})
+            return
+        # write user history (shared by both paths)
+        rec = self.state.chat.append(
+            role="user",
+            text=text,
+            source="ios-app",
+            quoted_ts=quoted_ts,
+            location=location,
+        )
         self.state.typing_state = {"is_typing": True, "since": rec["ts"]}
-        # 注入文本到 active tmux session
-        # 2026-05-14 build 200 — 不依赖 ~/scripts/bus_send.py (Opia 内部 file, ccc 公开版用户没有)
-        # 如果 bus_send.py 存在 用它走 bus dispatcher 路由 (Opia 内部多 agent 协调用)
-        # 不存在 fallback 直接 tmux paste-buffer + send-keys 注入 (ccc 公开版默认走这条)
+
+        # build injected text once (quote / location / TTS hint)
+        injected = self._build_injected_text(text, rec)
+
+        # --- home-mcp path (async background thread) ---
+        if self.state.home_mcp_enabled:
+            threading.Thread(
+                target=self._run_home_mcp_chat_async,
+                args=(injected, rec),
+                daemon=True,
+            ).start()
+            self._send_json(200, {"ok": True, "record": rec, "mode": "home-mcp"})
+            return
+
+        # --- original tmux path ---
         target_session = (self.state.active_session or self.state.default_session).strip()
         ok, err = self._inject_to_session(target_session, injected, source="ios-app", sender="iphone")
         if not ok:
-            # 注入失败 (target session 不存在 / tmux 没装 / bus_send crash 等). 用 502 surface
-            # 给客户端 不再 silent 200 — 否则 ccc app 显示发送成功但 chain 根本收不到.
             self._send_json(502, {
                 "ok": False,
                 "error": f"inject to tmux session '{target_session}' failed: {err}",
                 "record": rec,
             })
             return
-        self._send_json(200, {"ok": True, "record": rec})
+        self._send_json(200, {"ok": True, "record": rec, "mode": "tmux"})
 
     def _inject_to_session(self, session: str, text: str, source: str = "ios-app", sender: str = "iphone"):
         """Inject text into target tmux session. Returns (success, error_msg).
