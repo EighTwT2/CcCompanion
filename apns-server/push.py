@@ -53,7 +53,7 @@ from device_token_store import DeviceTokenStore
 from task_queue import TaskQueue
 from chat_history import ChatHistory, EphemeralTaskBuffer
 from diary_stream import DiaryStream
-from group_chat import GroupChatStore
+from group_chat import GroupChatStore, reload_agents_config as _reload_roster
 from calendar_store import CalendarStore, CATEGORIES, CATEGORY_LABELS
 from rp_history import RPHistory, validate_sid as validate_rp_sid
 from diary import Diary
@@ -255,16 +255,25 @@ WEB_CHAT_HTML = r"""<!DOCTYPE html>
 
 class ServerState:
     def __init__(self, config: dict[str, Any], sandbox_override: bool | None = None):
-        apns_cfg = config["apns"]
-        self.bundle_id: str = apns_cfg["bundle_id"]
-        self.team_id: str = apns_cfg["team_id"]
-        self.key_id: str = apns_cfg["key_id"]
-        self.p8_path: str = apns_cfg["p8_path"]
-        self.sandbox: bool = (
-            sandbox_override
-            if sandbox_override is not None
-            else apns_cfg.get("sandbox", True)
-        )
+        apns_cfg = config.get("apns", {})
+        _apns_required = ("p8_path", "team_id", "key_id", "bundle_id")
+        self.apns_enabled: bool = all(apns_cfg.get(k) for k in _apns_required)
+        if self.apns_enabled:
+            self.bundle_id: str = apns_cfg["bundle_id"]
+            self.team_id: str = apns_cfg["team_id"]
+            self.key_id: str = apns_cfg["key_id"]
+            self.p8_path: str = apns_cfg["p8_path"]
+            self.sandbox: bool = (
+                sandbox_override
+                if sandbox_override is not None
+                else apns_cfg.get("sandbox", True)
+            )
+        else:
+            self.bundle_id = ""
+            self.team_id = ""
+            self.key_id = ""
+            self.p8_path = ""
+            self.sandbox = False
 
         server_cfg = config.get("server", {})
         self.host: str = server_cfg.get("host", "127.0.0.1")
@@ -282,40 +291,64 @@ class ServerState:
         self.allow_public_bind: bool = bool(server_cfg.get("allow_public_bind", False))
         self.allow_remote_control: bool = bool(server_cfg.get("allow_remote_control", False))
         self.allowed_ips: list[str] = list(server_cfg.get("allowed_ips", []) or [])
+        self.default_session: str = server_cfg.get("default_session", "cc")
 
-        self.jwt = APNsJWT(
-            p8_path=self.p8_path,
-            key_id=self.key_id,
-            team_id=self.team_id,
-        )
-        # primary client 跟 self.sandbox 配合 (默认是 config 里设的)
-        self.client = APNsClient(
-            bundle_id=self.bundle_id,
-            jwt_provider=self.jwt,
-            sandbox=self.sandbox,
-        )
-        # alt client 跟 primary 相反 当 BadDeviceToken 时 fallback 试这个
-        # 解 5-1 BadDeviceToken 反复问题 — token 的 endpoint 不一定跟 server 配置一致
-        # (例 TestFlight 通常 prod 但开发 build 是 sandbox 一台 device 在两种 build 间切会改 endpoint)
-        self.client_alt = APNsClient(
-            bundle_id=self.bundle_id,
-            jwt_provider=self.jwt,
-            sandbox=not self.sandbox,
-        )
-        self._primary_endpoint = "sandbox" if self.sandbox else "prod"
-        self._alt_endpoint = "prod" if self.sandbox else "sandbox"
+        # home-mcp integration
+        home_mcp_cfg = config.get('home_mcp', {})
+        self.home_mcp_enabled: bool = bool(home_mcp_cfg.get('enabled', False))
+        self.home_mcp_api_url: str = home_mcp_cfg.get('api_url', '').rstrip('/')
+        self.home_mcp_timeout: int = int(home_mcp_cfg.get('timeout_seconds', 120))
+        self.home_mcp_fallback_to_tmux: bool = bool(home_mcp_cfg.get('fallback_to_tmux', True))
+        key_file = home_mcp_cfg.get('api_key_file', '')
+        if key_file:
+            try:
+                self.home_mcp_api_key = Path(key_file).expanduser().read_text().strip()
+            except Exception:
+                self.home_mcp_api_key = ''
+        else:
+            self.home_mcp_api_key = home_mcp_cfg.get('api_key', '')
+        # end home-mcp
+
+        if self.apns_enabled:
+            self.jwt = APNsJWT(
+                p8_path=self.p8_path,
+                key_id=self.key_id,
+                team_id=self.team_id,
+            )
+            # primary client 跟 self.sandbox 配合 (默认是 config 里设的)
+            self.client = APNsClient(
+                bundle_id=self.bundle_id,
+                jwt_provider=self.jwt,
+                sandbox=self.sandbox,
+            )
+            # alt client 跟 primary 相反 当 BadDeviceToken 时 fallback 试这个
+            # 解 5-1 BadDeviceToken 反复问题 — token 的 endpoint 不一定跟 server 配置一致
+            # (例 TestFlight 通常 prod 但开发 build 是 sandbox 一台 device 在两种 build 间切会改 endpoint)
+            self.client_alt = APNsClient(
+                bundle_id=self.bundle_id,
+                jwt_provider=self.jwt,
+                sandbox=not self.sandbox,
+            )
+            self._primary_endpoint = "sandbox" if self.sandbox else "prod"
+            self._alt_endpoint = "prod" if self.sandbox else "sandbox"
+            self.notification_client = APNsClient(
+                bundle_id=self.bundle_id,
+                jwt_provider=self.jwt,
+                sandbox=False,
+            )
+        else:
+            self.jwt = None
+            self.client = None
+            self.client_alt = None
+            self._primary_endpoint = None
+            self._alt_endpoint = None
+            self.notification_client = None
 
         self.tokens = TokenStore(self.token_store_path)
 
         # standard remote notification device tokens (非 Live Activity)
         device_tokens_path = Path(self.token_store_path).parent / "device_tokens.jsonl"
         self.device_tokens = DeviceTokenStore(device_tokens_path)
-        # 通知推送 client 强制走 production (device token 的 endpoint 跟 Live Activity 独立)
-        self.notification_client = APNsClient(
-            bundle_id=self.bundle_id,
-            jwt_provider=self.jwt,
-            sandbox=False,
-        )
 
         # task queue 持久化跟 token 同目录
         task_queue_path = Path(self.token_store_path).parent / "task_queue.json"
@@ -356,11 +389,11 @@ class ServerState:
         # 当前活跃 chain session (slash /switch 持久化)
         active_session_path = Path(self.token_store_path).expanduser().parent / "active_session.json"
         self.active_session_path = active_session_path
-        self.active_session: str = "opia"  # default
+        self.active_session: str = self.default_session  # default
         if active_session_path.exists():
             try:
                 _as = json.loads(active_session_path.read_text())
-                self.active_session = _as.get("active_sid", "opia")
+                self.active_session = _as.get("active_sid", self.default_session)
             except Exception:
                 pass
         self.diary = Diary(Path("~/Documents/星原/眠的小家/日记/").expanduser())
@@ -387,8 +420,9 @@ class ServerState:
         self.config: dict[str, Any] = config
 
         logger.info(
-            "loaded bundle_id=%s sandbox=%s store=%s tokens=%d tasks_active=%s",
-            self.bundle_id,
+            "loaded apns_enabled=%s bundle_id=%s sandbox=%s store=%s tokens=%d tasks_active=%s",
+            self.apns_enabled,
+            self.bundle_id or "(none)",
             self.sandbox,
             self.token_store_path,
             len(self.tokens.all_active()),
@@ -396,7 +430,8 @@ class ServerState:
         )
 
     def shutdown(self):
-        self.client.close()
+        if self.client:
+            self.client.close()
 
 
 # ---------- helpers ----------
@@ -575,6 +610,9 @@ class PushHandler(BaseHTTPRequestHandler):
             return
         if self.path == "/group/roster":
             self._handle_group_roster()
+            return
+        if self.path.startswith("/group/roster/online"):
+            self._handle_group_roster_online()
             return
         if self.path == "/group/status":
             self._handle_group_status()
@@ -776,6 +814,7 @@ class PushHandler(BaseHTTPRequestHandler):
                     "active_tokens": len(self.state.tokens.all_active()),
                     "sandbox": self.state.sandbox,
                     "bundle_id": self.state.bundle_id,
+                    "apns_enabled": self.state.apns_enabled,
                 },
             )
             return
@@ -783,7 +822,15 @@ class PushHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "version": self.server_version})
             return
         if self.path == "/web/chat" or self.path.startswith("/web/chat?"):
-            self._serve_web_chat()
+            from urllib.parse import urlparse, parse_qs
+            _qs = parse_qs(urlparse(self.path).query)
+            _qt = _qs.get("token", [None])[0]
+            if _qt and self.state.shared_secret and _qt == self.state.shared_secret:
+                self._serve_web_chat(auth_token=_qt)
+            elif not self.state.strict_auth or self._auth_matches():
+                self._serve_web_chat(auth_token=None)
+            else:
+                self._send_json(401, {"error": "unauthorized — use /web/chat?token=YOUR_SECRET"})
             return
         if self.path == "/gomoku/state":
             self._handle_gomoku_state()
@@ -868,6 +915,11 @@ class PushHandler(BaseHTTPRequestHandler):
         # /chat/upload 走 multipart 不解析 JSON 直接 handle raw (现在含 query string)
         if self.path.startswith("/chat/upload"):
             self._handle_chat_upload()
+            return
+        # Build 217-patch-A: /group/upload mirrors /chat/upload but writes to
+        # group_chat with sender_id (default "amian") instead of chat.role.
+        if self.path.startswith("/group/upload"):
+            self._handle_group_upload()
             return
         if self.path == "/diary/upload":
             self._handle_diary_upload()
@@ -975,6 +1027,10 @@ class PushHandler(BaseHTTPRequestHandler):
             self._handle_group_delete(body)
         elif self.path == "/group/clear":
             self._handle_group_clear(body)
+        elif self.path == "/group/members/add":
+            self._handle_group_members_add(body)
+        elif self.path == "/group/members/delete":
+            self._handle_group_members_delete(body)
         elif self.path == "/calendar/add":
             self._handle_calendar_add(body)
         elif self.path == "/calendar/update":
@@ -1084,13 +1140,16 @@ class PushHandler(BaseHTTPRequestHandler):
         if not token:
             self._send_json(400, {"error": "token required"})
             return
-        is_new = self.state.device_tokens.register(token)
+        ai_name = str(body.get("ai_name") or "").strip()
+        is_new = self.state.device_tokens.register(token, ai_name)
         logger.info("device_token %s token=%s... total=%d",
                     "new" if is_new else "refresh", token[:8], len(self.state.device_tokens))
         self._send_json(200, {"ok": True, "new": is_new, "total": len(self.state.device_tokens)})
 
     def _send_chat_notification(self, title: str, body_text: str):
         """向所有已注册设备发 standard APNs banner 通知 (non-Live-Activity)."""
+        if not self.state.apns_enabled:
+            return
         device_tokens = self.state.device_tokens.all_tokens()
         if not device_tokens:
             return
@@ -1316,6 +1375,8 @@ class PushHandler(BaseHTTPRequestHandler):
             cs["taskTotal"] = 0
             cs["taskStep"] = ""
             cs["taskProgress"] = 0.0
+        if not self.state.apns_enabled:
+            return
         active_tokens = self.state.tokens.all_active()
         if not active_tokens:
             return
@@ -2153,6 +2214,10 @@ class PushHandler(BaseHTTPRequestHandler):
         except Exception:
             limit = 100
         limit = min(max(limit, 1), 500)
+        # Build 220 item 13: optional viewer heartbeat for online roster.
+        viewer = self._query_value(qs, "viewer") or self._query_value(qs, "sender_id")
+        if viewer:
+            self.state.group_chat.touch_active(viewer)
         records = self.state.group_chat.read_since(since_ts=since, limit=limit)
         self._send_json(
             200,
@@ -2164,6 +2229,16 @@ class PushHandler(BaseHTTPRequestHandler):
                 "status": self.state.group_chat.status_snapshot(self._group_tmux_session_exists),
             },
         )
+
+    def _handle_group_roster_online(self):
+        """Build 220 item 13 — 在线人数 endpoint.
+        在线 = 最近 60s 有 group_send / group_upload / group_append (append 自动更新)
+        或显式 poll heartbeat (sender_id query). agent 端 tmux session exists 也算.
+        """
+        active_senders = self.state.group_chat.recently_active_senders(window_seconds=60)
+        tmux_online = self._group_online_agents()
+        merged = sorted(set(active_senders) | set(tmux_online))
+        self._send_json(200, {"ok": True, "count": len(merged), "online": merged})
 
     def _handle_group_send(self, body: dict[str, Any]):
         text = str(body.get("text") or "").strip()
@@ -2244,36 +2319,16 @@ class PushHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": str(e)})
             return
 
-        if targets:
-            context = "\n".join(self.state.group_chat.context_lines(limit=20))
-            for agent_id in targets:
-                self.state.group_chat.set_typing(agent_id, True, dispatch_id=dispatch_id)
-            try:
-                subprocess.Popen(
-                    [
-                        "python3",
-                        self.state.bus_send_path,
-                        "--source", "ios-group",
-                        "--sender", sender_id,
-                        "--channel", "group",
-                        "--text", text,
-                        "--message-id", rec["id"],
-                        "--parent-msg-id", str(body.get("parent_msg_id") or ""),
-                        "--mentions", ",".join(mentions),
-                        "--to", ",".join(targets),
-                        "--context", context,
-                        "--hop-count", str(hop_count + 1),
-                        "--inject-only",
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            except Exception as e:
-                logger.warning("group bus_send fail: %s", e)
-                delivery["failed"] = targets
-                delivery["targets"] = targets
-                for agent_id in targets:
-                    self.state.group_chat.set_typing(agent_id, False, dispatch_id=dispatch_id)
+        self._group_fan_out(
+            sender_id=sender_id,
+            text=text,
+            rec=rec,
+            mentions=mentions,
+            targets=targets,
+            parent_msg_id=body.get("parent_msg_id"),
+            hop_count=hop_count,
+            dispatch_id=dispatch_id,
+        )
 
         self._send_json(200, {"ok": True, "record": rec, "targets": targets})
 
@@ -2329,37 +2384,70 @@ class PushHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": str(e)})
             return
         self.state.group_chat.set_typing(sender_id, False)
-        # 2026-05-05 加 fan-out trigger 当 sender 是 agent + mentions 含 agent
-        if targets:
-            dispatch_id = f"dsp_{int(time.time() * 1000)}"
-            context = "\n".join(self.state.group_chat.context_lines(limit=20))
-            for agent_id in targets:
-                self.state.group_chat.set_typing(agent_id, True, dispatch_id=dispatch_id)
-            try:
-                subprocess.Popen(
-                    [
-                        "python3",
-                        self.state.bus_send_path,
-                        "--source", "ios-group",
-                        "--sender", sender_id,
-                        "--channel", "group",
-                        "--text", text,
-                        "--message-id", rec["id"],
-                        "--parent-msg-id", str(body.get("parent_msg_id") or ""),
-                        "--mentions", ",".join(mentions),
-                        "--to", ",".join(targets),
-                        "--context", context,
-                        "--hop-count", str(hop_count + 1),
-                        "--inject-only",
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            except Exception as e:
-                logger.warning("group fan-out fail: %s", e)
-                for agent_id in targets:
-                    self.state.group_chat.set_typing(agent_id, False, dispatch_id=dispatch_id)
+        self._group_fan_out(
+            sender_id=sender_id,
+            text=text,
+            rec=rec,
+            mentions=mentions,
+            targets=targets,
+            parent_msg_id=body.get("parent_msg_id"),
+            hop_count=hop_count,
+        )
         self._send_json(200, {"ok": True, "record": rec, "targets": targets})
+
+    def _group_fan_out(
+        self,
+        *,
+        sender_id: str,
+        text: str,
+        rec: dict[str, Any],
+        mentions: list[str],
+        targets: list[str],
+        parent_msg_id: Any = None,
+        hop_count: int = 0,
+        dispatch_id: str | None = None,
+    ) -> str:
+        """共享的群消息 fan-out 注入逻辑 (build 217-patch-A-revision P1 + B-combined A-R2).
+        被 /group/send + /group/upload 共用. Popen 起 bus_send 注入 tmux session.
+        返回 dispatch_id; 当 caller 提前生成并传入时直接复用, 否则内部生成.
+        Popen 成功 → rec.delivery.delivered = list(targets); 异常 → failed = list(targets).
+        """
+        if dispatch_id is None:
+            dispatch_id = f"dsp_{int(time.time() * 1000)}"
+        delivery = rec.setdefault("delivery", {})
+        delivery.setdefault("dispatch_id", dispatch_id)
+        if not targets:
+            return dispatch_id
+        context = "\n".join(self.state.group_chat.context_lines(limit=20))
+        for agent_id in targets:
+            self.state.group_chat.set_typing(agent_id, True, dispatch_id=dispatch_id)
+        try:
+            subprocess.Popen(
+                [
+                    "python3",
+                    self.state.bus_send_path,
+                    "--source", "ios-group",
+                    "--sender", sender_id,
+                    "--channel", "group",
+                    "--text", text,
+                    "--message-id", rec["id"],
+                    "--parent-msg-id", str(parent_msg_id or ""),
+                    "--mentions", ",".join(mentions),
+                    "--to", ",".join(targets),
+                    "--context", context,
+                    "--hop-count", str(hop_count + 1),
+                    "--inject-only",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            delivery["delivered"] = list(targets)
+        except Exception as e:
+            logger.warning("group fan-out fail: %s", e)
+            delivery["failed"] = list(targets)
+            for agent_id in targets:
+                self.state.group_chat.set_typing(agent_id, False, dispatch_id=dispatch_id)
+        return dispatch_id
 
     def _infer_group_task_owner(self, body: dict[str, Any], mentions: list[str]) -> str | None:
         assignee = body.get("assignee") or body.get("assigned_to")
@@ -2394,6 +2482,62 @@ class PushHandler(BaseHTTPRequestHandler):
                 jsonl.write_text("")
                 self.state.group_chat._last_ts = ""
             self._send_json(200, {"ok": True, "cleared": True, "backup": str(bak) if jsonl.exists() else None})
+        except Exception as e:
+            self._send_json(500, {"ok": False, "error": str(e)})
+
+    # ---------- Build 218 S4 — user member add/delete (gitignored overrides) ----------
+
+    def _members_override_file(self, kind: str) -> Path:
+        """kind: 'additions' or 'removals'. Stored alongside apns-server data dir."""
+        base = Path(self.state.bus_send_path).parent if False else (Path(__file__).resolve().parent / "user_overrides")
+        base.mkdir(parents=True, exist_ok=True)
+        return base / f"group_member_{kind}.json"
+
+    def _handle_group_members_add(self, body: dict[str, Any]):
+        member_id = str(body.get("id") or "").strip()
+        if not member_id:
+            self._send_json(400, {"error": "id required"})
+            return
+        record = {
+            "id": member_id,
+            "display_name": str(body.get("display_name") or member_id),
+            "avatar": str(body.get("avatar") or ""),
+            "color": str(body.get("color") or "slate"),
+            "model": str(body.get("model") or ""),
+            "tmux": str(body.get("tmux") or ""),
+            "can_reply": bool(body.get("can_reply", True)),
+            "kind": "agent",
+        }
+        path = self._members_override_file("additions")
+        try:
+            existing: list[dict[str, Any]] = []
+            if path.exists():
+                existing = json.loads(path.read_text(encoding="utf-8") or "[]")
+            existing = [r for r in existing if r.get("id") != member_id]
+            existing.append(record)
+            path.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+            # Build 218 r3 item 4 — hot-reload roster so mentions route to the new agent immediately.
+            _reload_roster()
+            self._send_json(200, {"ok": True, "member": record, "roster_reloaded": True})
+        except Exception as e:
+            self._send_json(500, {"ok": False, "error": str(e)})
+
+    def _handle_group_members_delete(self, body: dict[str, Any]):
+        member_id = str(body.get("id") or "").strip()
+        if not member_id:
+            self._send_json(400, {"error": "id required"})
+            return
+        path = self._members_override_file("removals")
+        try:
+            existing: list[str] = []
+            if path.exists():
+                existing = json.loads(path.read_text(encoding="utf-8") or "[]")
+            if member_id not in existing:
+                existing.append(member_id)
+            path.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+            # Build 218 r3 item 4 — hot-reload roster so mentions stop routing to the removed agent.
+            _reload_roster()
+            self._send_json(200, {"ok": True, "removed": member_id, "roster_reloaded": True})
         except Exception as e:
             self._send_json(500, {"ok": False, "error": str(e)})
 
@@ -2563,14 +2707,28 @@ class PushHandler(BaseHTTPRequestHandler):
 
     # ---------- chat handlers ----------
 
-    def _serve_web_chat(self):
-        html = WEB_CHAT_HTML.encode("utf-8")
+    def _serve_web_chat(self, auth_token=None):
+        html = WEB_CHAT_HTML
+        if auth_token:
+            inject = f'  const AUTH_TOKEN = {json.dumps(auth_token)};\n  history.replaceState({{}}, \'\', \'/web/chat\');\n'
+        else:
+            inject = '  const AUTH_TOKEN = \'\';\n'
+        html = html.replace('<script>\n', '<script>\n' + inject, 1)
+        html = html.replace(
+            "const res = await fetch(url, { cache: 'no-store' });",
+            "const res = await fetch(url, { cache: 'no-store', headers: AUTH_TOKEN ? {'X-Auth-Token': AUTH_TOKEN} : {} });",
+        )
+        html = html.replace(
+            "headers: { 'Content-Type': 'application/json' },",
+            "headers: { 'Content-Type': 'application/json', ...(AUTH_TOKEN ? {'X-Auth-Token': AUTH_TOKEN} : {}) },",
+        )
+        data = html.encode('utf-8')
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(html)))
+        self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(html)
+        self.wfile.write(data)
 
     def _handle_chat_history(self):
         from urllib.parse import urlparse, parse_qs
@@ -2718,7 +2876,7 @@ class PushHandler(BaseHTTPRequestHandler):
         陌生的新 claude 不知道 UX 不友好. 改成"创了但不切" 用户想切过去再 /switch <sid> 显式."""
         import time as _t
         counter = _t.strftime("%H%M%S")
-        new_sid = f"opia-{counter}"
+        new_sid = f"{self.state.default_session}-{counter}"
         try:
             subprocess.run(["tmux", "new-session", "-d", "-s", new_sid], check=True, timeout=10)
             _t.sleep(0.5)
@@ -2942,26 +3100,10 @@ class PushHandler(BaseHTTPRequestHandler):
         except Exception as e:
             self._send_json(500, {"ok": False, "error": str(e)})
 
-    def _handle_chat_send(self, body: dict[str, Any]):
-        """iPhone 发消息进来 → 写 user 条 + 调 bus_send.py 注入主 session"""
-        text = body.get("text", "").strip()
-        quoted_ts = body.get("quoted_ts") or None
-        location = body.get("location") or None
-        if not text and not location:
-            self._send_json(400, {"error": "text or location required"})
-            return
-        # 写 user 历史
-        rec = self.state.chat.append(
-            role="user",
-            text=text,
-            source="ios-app",
-            quoted_ts=quoted_ts,
-            location=location,
-        )
-        # 包 quote 进注入文本 (主 session 收到 channel tag 内含 quote 上下文 + 时间戳跟 wechat 一致)
+    def _build_injected_text(self, text: str, rec: dict[str, Any]) -> str:
+        """Build the injected text string for tmux (extracted from _handle_chat_send)."""
         from datetime import datetime as _dt
         ts_prefix = "[" + _dt.now().strftime("%Y-%m-%d %H:%M:%S") + "]"
-        # TTS 模式 hint — 让 chain 看到自动带标点
         tts_hint = ""
         if self.state.settings.get("tts_enabled"):
             tts_hint = "[语音模式 这一条带标点回复]\n"
@@ -2979,24 +3121,172 @@ class PushHandler(BaseHTTPRequestHandler):
                 injected = f"{ts_prefix} {tts_hint}[引用 \"{rec['quoted_text']}\"]\n{loc_str}"
                 if text:
                     injected = f"{injected}\n{text}"
-        # set typing — Cc 收到 message 在 thinking
+        return injected
+
+    def _push_assistant_async(self, push_text: str):
+        """Push assistant reply via Live Activity + notification banner (async thread).
+        Copied from _handle_chat_append _async_side_effects closure."""
+        push_text_snap = push_text
+        active_tokens_snapshot = self.state.tokens.all_active()
+        snap_tasks = self.state.tasks.snapshot() if active_tokens_snapshot else None
+
+        def _do_push():
+            try:
+                if active_tokens_snapshot and self.state.apns_enabled:
+                    cs: dict[str, Any] = {
+                        "status": "spoke",
+                        "lastMessagePreview": push_text_snap[:200],
+                        "sourceChannel": "iPhone",
+                        "unreadCount": 0,
+                    }
+                    active_task = (snap_tasks or {}).get("active")
+                    if active_task:
+                        total = max(int(active_task["total"]), 1)
+                        current = int(active_task["current"])
+                        cs["taskTitle"] = active_task["title"]
+                        cs["taskCurrent"] = current
+                        cs["taskTotal"] = total
+                        cs["taskProgress"] = current / total
+                        if active_task.get("step"):
+                            cs["taskStep"] = str(active_task["step"])[:80]
+                    push_kwargs: dict[str, Any] = {"event": "update", "content_state": cs}
+                    if push_text_snap:
+                        push_kwargs["alert_title"] = self.state.device_tokens.default_ai_name()
+                        push_kwargs["alert_body"] = push_text_snap[:120]
+                    for tok in active_tokens_snapshot:
+                        try:
+                            self.state.client.push_live_activity(
+                                push_token=tok.token,
+                                **push_kwargs,
+                            )
+                        except Exception:
+                            pass
+                if push_text_snap and not push_text_snap.startswith("[op]"):
+                    self._send_chat_notification(
+                        self.state.device_tokens.default_ai_name(),
+                        push_text_snap[:80],
+                    )
+            except Exception as e:
+                logger.exception("async push error: %s", e)
+
+        threading.Thread(target=_do_push, daemon=True).start()
+
+    def _run_home_mcp_chat_async(self, injected: str, user_rec: dict[str, Any]):
+        """Background thread: call home-mcp SSE with injected text (quote/location/TTS),
+        write assistant, push APNs. On failure, fallback to tmux inject."""
+        import httpx
+
+        payload = {"session_id": self.state.active_session, "message": injected}
+        assistant_reply = ""
+        done_session_id = None
+
+        try:
+            with httpx.Client(timeout=self.state.home_mcp_timeout) as client:
+                with client.stream(
+                    "POST",
+                    f"{self.state.home_mcp_api_url}/chat/send",
+                    json=payload,
+                    headers={
+                        "Authorization": f"Bearer {self.state.home_mcp_api_key}",
+                        "Content-Type": "application/json",
+                        "Accept": "text/event-stream",
+                    },
+                ) as response:
+                    if response.status_code != 200:
+                        raise Exception(f"home-mcp HTTP {response.status_code}")
+
+                    for line in response.iter_lines():
+                        if not line.startswith("data: "):
+                            continue
+                        data = json.loads(line[6:])
+                        ev_type = data.get("type")
+
+                        if ev_type == "text":
+                            assistant_reply += data.get("text", "")
+                        elif ev_type == "done":
+                            done_session_id = data.get("session_id")
+                            if done_session_id:
+                                self.state.active_session = done_session_id
+                                _persist_active_session(self.state)
+                            break
+                        elif ev_type == "error":
+                            raise Exception(data.get("error", "home-mcp SSE error"))
+
+            if assistant_reply.strip():
+                if assistant_reply.strip() == ".":
+                    self.state.typing_state = {"is_typing": False, "since": None}
+                    return  # keepalive ping, no push, no history
+                assistant_rec = self.state.chat.append(
+                    role="assistant",
+                    text=assistant_reply,
+                    source="home-mcp",
+                )
+                self.state.typing_state = {"is_typing": False, "since": assistant_rec["ts"]}
+                self._push_assistant_async(assistant_reply)
+            else:
+                # empty reply — clear typing so iOS doesn't spin forever
+                self.state.typing_state = {"is_typing": False, "since": None}
+
+        except Exception as e:
+            logger.error("home-mcp async failed: %s", e)
+            tmux_fallback_ok = False
+            if self.state.home_mcp_fallback_to_tmux:
+                logger.warning("falling back to tmux inject for: %s", injected[:80])
+                try:
+                    target = (self.state.active_session or self.state.default_session).strip()
+                    ok, err = self._inject_to_session(target, injected, source="ios-app", sender="iphone")
+                    if not ok:
+                        logger.error("tmux fallback inject failed: %s", err)
+                    else:
+                        tmux_fallback_ok = True
+                except Exception as fe:
+                    logger.exception("tmux fallback also failed: %s", fe)
+            if not tmux_fallback_ok:
+                # only close typing if we are NOT handing off to the tmux stop-hook
+                self.state.typing_state = {"is_typing": False, "since": None}
+
+    def _handle_chat_send(self, body: dict[str, Any]):
+        """iPhone sends message -> write user record, then dispatch to home-mcp or tmux."""
+        text = body.get("text", "").strip()
+        quoted_ts = body.get("quoted_ts") or None
+        location = body.get("location") or None
+        if not text and not location:
+            self._send_json(400, {"error": "text or location required"})
+            return
+        # write user history (shared by both paths)
+        rec = self.state.chat.append(
+            role="user",
+            text=text,
+            source="ios-app",
+            quoted_ts=quoted_ts,
+            location=location,
+        )
         self.state.typing_state = {"is_typing": True, "since": rec["ts"]}
-        # 注入文本到 active tmux session
-        # 2026-05-14 build 200 — 不依赖 ~/scripts/bus_send.py (Opia 内部 file, ccc 公开版用户没有)
-        # 如果 bus_send.py 存在 用它走 bus dispatcher 路由 (Opia 内部多 agent 协调用)
-        # 不存在 fallback 直接 tmux paste-buffer + send-keys 注入 (ccc 公开版默认走这条)
-        target_session = (self.state.active_session or "opia").strip()
+
+        # build injected text once (quote / location / TTS hint)
+        injected = self._build_injected_text(text, rec)
+
+        # --- home-mcp path (async background thread) ---
+        if self.state.home_mcp_enabled:
+            threading.Thread(
+                target=self._run_home_mcp_chat_async,
+                args=(injected, rec),
+                daemon=True,
+            ).start()
+            self._send_json(200, {"ok": True, "record": rec, "mode": "home-mcp"})
+            return
+
+        # --- original tmux path ---
+        target_session = (self.state.active_session or self.state.default_session).strip()
         ok, err = self._inject_to_session(target_session, injected, source="ios-app", sender="iphone")
         if not ok:
-            # 注入失败 (target session 不存在 / tmux 没装 / bus_send crash 等). 用 502 surface
-            # 给客户端 不再 silent 200 — 否则 ccc app 显示发送成功但 chain 根本收不到.
             self._send_json(502, {
                 "ok": False,
                 "error": f"inject to tmux session '{target_session}' failed: {err}",
                 "record": rec,
             })
             return
-        self._send_json(200, {"ok": True, "record": rec})
+        self._send_json(200, {"ok": True, "record": rec, "mode": "tmux"})
 
     def _inject_to_session(self, session: str, text: str, source: str = "ios-app", sender: str = "iphone"):
         """Inject text into target tmux session. Returns (success, error_msg).
@@ -3275,17 +3565,18 @@ class PushHandler(BaseHTTPRequestHandler):
             logger.info("chat/regenerate extra_marked=%d ids=%s", extra_marked, extra_replace_ids)
 
         # 中断 chain (tmux Escape x 3 复用 chain_abort 逻辑)
+        _regen_session = self.state.active_session or self.state.default_session
         try:
             import subprocess
             import time as _t
             for i in range(3):
                 subprocess.run(
-                    ["tmux", "send-keys", "-t", "opia", "Escape"],
+                    ["tmux", "send-keys", "-t", _regen_session, "Escape"],
                     capture_output=True, text=True, timeout=5,
                 )
                 if i < 2:
                     _t.sleep(0.2)
-            logger.info("chat/regenerate sent 3x Escape to opia tmux")
+            logger.info("chat/regenerate sent 3x Escape to %s tmux", _regen_session)
         except Exception as e:
             logger.warning("chat/regenerate tmux abort fail: %s", e)
 
@@ -3309,7 +3600,7 @@ class PushHandler(BaseHTTPRequestHandler):
 
         # 注入 regenerate 文本到 active session — 走 _inject_to_session helper
         # ccc 公开用户没 ~/scripts/bus_send.py 时 fallback 直接 tmux 注入
-        target_session = (self.state.active_session or "opia").strip()
+        target_session = (self.state.active_session or self.state.default_session).strip()
         ok, err = self._inject_to_session(target_session, injected, source="ios-app", sender="iphone")
         if not ok:
             self._send_json(502, {
@@ -3376,7 +3667,7 @@ class PushHandler(BaseHTTPRequestHandler):
 
         # 通用 chat/append dedupe (非 move) 防 ios_reply 等客户端 retry 重复入库
         # 2026-05-07 修 用户 catch "为什么发两遍". role=move 走下面坐标幂等不动.
-        # 5-7 升级 5s→60s + cmid fallback 加 attachment + 命中返回原 rec (枢 review 推荐)
+        # 5-7 升级 5s→60s + cmid fallback 加 attachment + 命中返回原 rec (per code review)
         _req_t0 = time.time()
         client_msg_id = body.get("client_msg_id") or None
         dedupe_cache_key = None
@@ -3497,7 +3788,7 @@ class PushHandler(BaseHTTPRequestHandler):
             if isinstance(entry, tuple):
                 cache[dedupe_cache_key] = (entry[0], rec)
 
-        # 5-7 主修 (枢 review): Live Activity push 跟 standard notification 都搬到异步
+        # 5-7 主修 (per code review): Live Activity push 跟 standard notification 都搬到异步
         # 防 ACK 5-16s 阻塞 ios_reply 客户端 5s timeout
         # 这之前所有事必须做完 否则 ACK 后再读会拿不到 rec/text 之类局部
         active_tokens_snapshot = self.state.tokens.all_active() if role == "assistant" else []
@@ -3506,7 +3797,7 @@ class PushHandler(BaseHTTPRequestHandler):
 
         def _async_side_effects():
             try:
-                if active_tokens_snapshot:
+                if active_tokens_snapshot and self.state.apns_enabled:
                     cs: dict[str, Any] = {
                         "status": "spoke",
                         "lastMessagePreview": push_text_snap[:200],
@@ -3525,7 +3816,7 @@ class PushHandler(BaseHTTPRequestHandler):
                             cs["taskStep"] = str(active_task["step"])[:80]
                     push_kwargs: dict[str, Any] = {"event": "update", "content_state": cs}
                     if role == "assistant" and push_text_snap:
-                        push_kwargs["alert_title"] = "Cc"
+                        push_kwargs["alert_title"] = self.state.device_tokens.default_ai_name()
                         push_kwargs["alert_body"] = push_text_snap[:120]
                     apns_t0 = time.time()
                     for tok in active_tokens_snapshot:
@@ -3541,7 +3832,7 @@ class PushHandler(BaseHTTPRequestHandler):
                 # standard remote notification banner (非灵动岛) — 跳过 [op] 前缀和非 assistant
                 if role == "assistant" and push_text_snap and not push_text_snap.startswith("[op]"):
                     notif_t0 = time.time()
-                    self._send_chat_notification("Cc", push_text_snap[:80])
+                    self._send_chat_notification(self.state.device_tokens.default_ai_name(), push_text_snap[:80])
                     notif_ms = int((time.time() - notif_t0) * 1000)
                     print(f"notification_ms={notif_ms}", file=sys.stderr, flush=True)
             except Exception as e:
@@ -3654,7 +3945,7 @@ class PushHandler(BaseHTTPRequestHandler):
                 hint = f"[引用 \"{rec['quoted_text']}\"]\n" + hint
             # 给主 session 一条 hint 让 chain 读 file (mac mini 内可读 stored_path)
             hint += f"\n本地路径: {stored_path}"
-            target_session = (self.state.active_session or "opia").strip()
+            target_session = (self.state.active_session or self.state.default_session).strip()
             ok, err = self._inject_to_session(target_session, hint, source="ios-app", sender="iphone")
             if not ok:
                 # 附件已存盘 + 历史已 append 但 chain 注入失败 — 502 surface
@@ -3666,6 +3957,131 @@ class PushHandler(BaseHTTPRequestHandler):
                 return
 
         self._send_json(200, {"ok": True, "record": rec})
+
+    def _handle_group_upload(self):
+        """Build 217-patch-A — group chat 上传通道.
+
+        raw POST + query string (跟 /chat/upload 同款 header non-ASCII fall-back):
+          ?filename=foo.jpg&sender_id=user&text=caption&mentions=assistant,reviewer&reply_to=<grp_id>
+        body: raw bytes (image / file / video)
+
+        落盘到 attachments_dir (跟 chat 共享), 然后 group_chat.append() 入库,
+        最后走 _group_fan_out 注入给 @ 到的 agents (附件提示文本含路径).
+        attachment-only message 允许 (text 可空).
+        """
+        import uuid as _uuid
+        from urllib.parse import urlparse, parse_qs, unquote
+
+        qs = parse_qs(urlparse(self.path).query)
+        filename = (qs.get("filename", [None])[0]
+                    or self.headers.get("X-Filename")
+                    or "upload.bin")
+        sender_id = (qs.get("sender_id", [None])[0]
+                     or self.headers.get("X-Sender-Id")
+                     or "amian")
+        text = (qs.get("text", [None])[0]
+                or self.headers.get("X-Text")
+                or "")
+        reply_to = (qs.get("reply_to", [None])[0]
+                    or self.headers.get("X-Reply-To")
+                    or None)
+        mentions_raw = qs.get("mentions", [None])[0] or self.headers.get("X-Mentions") or ""
+        mentions_list = [m for m in mentions_raw.split(",") if m.strip()] if mentions_raw else []
+
+        try:
+            if filename:
+                filename = unquote(filename)
+        except Exception:
+            pass
+
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except Exception:
+            length = 0
+        if length <= 0 or length > 50 * 1024 * 1024:
+            self._send_json(400, {"error": "invalid content-length (max 50MB)"})
+            return
+
+        ext = Path(filename).suffix.lower()
+        image_exts = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif"}
+        video_exts = {".mp4", ".mov", ".m4v"}
+        audio_exts = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"}
+        if ext in image_exts:
+            atype = "image"
+        elif ext in video_exts:
+            atype = "video"
+        elif ext in audio_exts:
+            atype = "audio"
+        else:
+            atype = "file"
+
+        stored_name = f"{_uuid.uuid4().hex}{ext}"
+        stored_path = self.state.attachments_dir / stored_name
+
+        try:
+            with stored_path.open("wb") as f:
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read(min(remaining, 65536))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    remaining -= len(chunk)
+        except Exception as e:
+            logger.exception("group upload write fail")
+            self._send_json(500, {"error": f"write fail: {e}"})
+            return
+
+        attachment_url = f"/attachments/{stored_name}"
+
+        normalized_mentions = self.state.group_chat.normalize_mentions(mentions_list, text)
+        targets = self.state.group_chat.targets_for(
+            sender_id,
+            normalized_mentions,
+            self._group_online_agents(),
+            hop_count=0,
+        )
+
+        dispatch_id = f"dsp_{int(time.time() * 1000)}"
+        try:
+            rec = self.state.group_chat.append(
+                sender_id,
+                text,
+                source="ios-app",
+                mentions=normalized_mentions,
+                reply_to=reply_to,
+                parent_msg_id=reply_to,
+                delivery={
+                    "targets": targets,
+                    "delivered": [],
+                    "failed": [],
+                    "mode": "upload",
+                    "dispatch_id": dispatch_id,
+                },
+                attachment_url=attachment_url,
+                attachment_filename=filename,
+                attachment_type=atype,
+            )
+        except ValueError as e:
+            self._send_json(400, {"error": str(e)})
+            return
+
+        type_label = {"image": "图片", "video": "视频", "audio": "音频", "file": "文件"}.get(atype, "附件")
+        fan_out_text = f"[用户上传{type_label}: {filename}] {text}".strip()
+        fan_out_text += f"\n本地路径: {stored_path}"
+        fan_out_text += f"\n远端 URL: {attachment_url}"
+        self._group_fan_out(
+            sender_id=sender_id,
+            text=fan_out_text,
+            rec=rec,
+            mentions=normalized_mentions,
+            targets=targets,
+            parent_msg_id=reply_to,
+            hop_count=0,
+            dispatch_id=dispatch_id,
+        )
+
+        self._send_json(200, {"ok": True, "record": rec, "targets": targets})
 
     def _handle_attachment_get(self):
         """静态服务 attachment 文件 — GET /attachments/<filename>"""
@@ -4004,7 +4420,7 @@ class PushHandler(BaseHTTPRequestHandler):
     def _handle_tmux_capture(self):
         from urllib.parse import urlparse, parse_qs
         qs = parse_qs(urlparse(self.path).query)
-        session = qs.get("session", ["opia"])[0]
+        session = qs.get("session", [self.state.default_session])[0]
         try:
             lines = int(qs.get("lines", ["120"])[0])
         except Exception:
@@ -4029,10 +4445,25 @@ class PushHandler(BaseHTTPRequestHandler):
         keys = body.get("keys", "")
         # 兜底 body 没传 session 时走当前 active_session 而不是写死 opia
         # (build 199 fix: /switch 后 iOS 没传 session 字段也能 follow active)
-        session = body.get("session") or self.state.active_session or "opia"
+        session = body.get("session") or self.state.active_session or self.state.default_session
         enter = bool(body.get("enter", True))
+        # 2026-05-19 新增 key 字段: 真发特殊键 (Escape / Up / Down / Enter / Tab / C-c)
+        # 跟 keys (文本) 区分 — keys 走 paste-buffer 文本注入 / key 走 send-keys 键名
+        # 解决之前 sendEscape sendRawKey("Escape") 字面粘到 shell 不是真按 esc 的问题
+        special_key = body.get("key")
+        SPECIAL_KEY_WHITELIST = {"Escape", "Up", "Down", "Enter", "Tab", "C-c", "C-l"}
+        if special_key:
+            if special_key not in SPECIAL_KEY_WHITELIST:
+                self._send_json(400, {"error": f"key not in whitelist: {special_key}"})
+                return
+            try:
+                subprocess.run(["tmux", "send-keys", "-t", session, special_key], check=False)
+                self._send_json(200, {"ok": True, "session": session, "key": special_key})
+            except Exception as e:
+                self._send_json(500, {"error": str(e)})
+            return
         if not keys and not enter:
-            self._send_json(400, {"error": "keys or enter required"})
+            self._send_json(400, {"error": "keys or enter or key required"})
             return
         try:
             if keys:
@@ -4117,6 +4548,9 @@ class PushHandler(BaseHTTPRequestHandler):
         event = body.get("event", "update")
         if event not in {"update", "end"}:
             self._send_json(400, {"error": f"unsupported event: {event}"})
+            return
+        if not self.state.apns_enabled:
+            self._send_json(200, {"ok": True, "delivered": 0, "skipped": True, "note": "APNs not configured"})
             return
 
         content_state = _state_to_payload(body)

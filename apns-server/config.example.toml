@@ -53,3 +53,32 @@ allow_remote_control = false
 # IP 访问白名单. 空列表=不限制.
 # 可选值例: ["127.0.0.1", "10.0.0.0/8", "192.168.0.0/16", "172.16.0.0/12"]
 allowed_ips = []
+
+# default_session sets the tmux session name CcCompanion connects to.
+# Change this to match your own tmux session name.
+# default_session = "cc"
+
+[home_mcp]
+# Set enabled = true to route chat through home-mcp instead of direct tmux inject.
+# When enabled, the server starts a background thread to call home-mcp /chat/send
+# and delivers the reply via APNs push (same as the stop-hook flow).
+enabled = false
+
+# home-mcp server URL (default: localhost, same VPS)
+api_url = "http://127.0.0.1:3000"
+
+# Path to a file containing the home-mcp API key (one line, plain text).
+# The file should be chmod 600 and outside the git repo.
+# Fallback: if api_key_file is empty or unreadable, api_key is used directly.
+api_key_file = "/home/ccc/.ccc-home-mcp-key"
+
+# Do NOT commit your real API key here — use api_key_file instead.
+# This fallback is only for development convenience.
+api_key = ""
+
+# When home-mcp fails (timeout, 401, SSE error), fall back to tmux inject.
+# No duplicate user record is written.
+fallback_to_tmux = true
+
+# HTTP timeout in seconds (model responses may take a while).
+timeout_seconds = 120
