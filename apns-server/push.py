@@ -52,6 +52,7 @@ from token_store import TokenStore
 from device_token_store import DeviceTokenStore
 from task_queue import TaskQueue
 from chat_history import ChatHistory, EphemeralTaskBuffer
+from unified_sync import UnifiedSyncChatHistory
 from diary_stream import DiaryStream
 from group_chat import GroupChatStore, reload_agents_config as _reload_roster
 from calendar_store import CalendarStore, CATEGORIES, CATEGORY_LABELS
@@ -309,6 +310,14 @@ class ServerState:
             self.home_mcp_api_key = home_mcp_cfg.get('api_key', '')
         # end home-mcp
 
+        # unified history sidecar sync (disabled by default)
+        unified_cfg = config.get("unified_history", {})
+        self.unified_history_enabled: bool = bool(unified_cfg.get("enabled", False))
+        self.unified_history_db_path: str = unified_cfg.get(
+            "db_path",
+            "/var/lib/lumileoforever/unified/unified.db",
+        )
+
         if self.apns_enabled:
             self.jwt = APNsJWT(
                 p8_path=self.p8_path,
@@ -356,7 +365,13 @@ class ServerState:
 
         # chat history 持久化跟 token 同目录
         chat_history_path = Path(self.token_store_path).parent / "chat_history.jsonl"
-        self.chat = ChatHistory(chat_history_path)
+        base_chat = ChatHistory(chat_history_path)
+        self.chat = UnifiedSyncChatHistory(
+            base_chat,
+            enabled=self.unified_history_enabled,
+            db_path=self.unified_history_db_path,
+            session_id_provider=lambda: f"ccc:{(getattr(self, 'active_session', None) or self.default_session).strip()}",
+        )
         group_chat_path = Path(self.token_store_path).parent / "group_chat.jsonl"
         group_state_path = Path(self.token_store_path).parent / "group_state.json"
         self.group_chat = GroupChatStore(group_chat_path, group_state_path)
