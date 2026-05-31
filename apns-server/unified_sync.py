@@ -32,25 +32,66 @@ CREATE TABLE IF NOT EXISTS unified_turns (
   duration_ms      INTEGER,
   first_token_ms   INTEGER,
   ccc_source       TEXT,
+  source_message_id TEXT,
+  status           TEXT    NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'deleted')),
+  updated_at       TEXT    NOT NULL DEFAULT (datetime('now')),
+  deleted_at       TEXT,
+  superseded_by    INTEGER,
+  edit_version     INTEGER NOT NULL DEFAULT 1,
+  source_updated_at TEXT,
   created_at       TEXT    NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_unified_turns_ts
   ON unified_turns(ts);
 CREATE INDEX IF NOT EXISTS idx_unified_turns_src_sess
   ON unified_turns(source, session_id, ts);
+CREATE INDEX IF NOT EXISTS idx_unified_source_message
+  ON unified_turns(source, source_message_id);
+CREATE INDEX IF NOT EXISTS idx_unified_active_order
+  ON unified_turns(source, session_id, status, ts);
+CREATE INDEX IF NOT EXISTS idx_unified_superseded_by
+  ON unified_turns(superseded_by);
 """
 
 
 INSERT_SQL = """
 INSERT INTO unified_turns
-  (source, role, text, ts, session_id,
+  (source, source_message_id, status, edit_version,
+   role, text, ts, session_id,
    thinking, input_tokens, output_tokens,
-   model_provider, model_id, duration_ms, first_token_ms, ccc_source)
+   model_provider, model_id, duration_ms, first_token_ms, ccc_source,
+   source_updated_at, deleted_at, superseded_by)
 VALUES
-  (:source, :role, :text, :ts, :session_id,
+  (:source, :source_message_id, 'active', 1,
+   :role, :text, :ts, :session_id,
    :thinking, :input_tokens, :output_tokens,
-   :model_provider, :model_id, :duration_ms, :first_token_ms, :ccc_source)
+   :model_provider, :model_id, :duration_ms, :first_token_ms, :ccc_source,
+   :source_updated_at, NULL, NULL)
 """
+
+
+def _ensure_unified_turns_v2(con: sqlite3.Connection) -> None:
+    cols = {
+        row[1] for row in con.execute("PRAGMA table_info(unified_turns)")
+    }
+    if "source_message_id" not in cols:
+        con.execute("ALTER TABLE unified_turns ADD COLUMN source_message_id TEXT")
+    if "status" not in cols:
+        con.execute("ALTER TABLE unified_turns ADD COLUMN status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'deleted'))")
+    if "updated_at" not in cols:
+        con.execute("ALTER TABLE unified_turns ADD COLUMN updated_at TEXT NOT NULL DEFAULT (datetime('now'))")
+    if "deleted_at" not in cols:
+        con.execute("ALTER TABLE unified_turns ADD COLUMN deleted_at TEXT")
+    if "superseded_by" not in cols:
+        con.execute("ALTER TABLE unified_turns ADD COLUMN superseded_by INTEGER")
+    if "edit_version" not in cols:
+        con.execute("ALTER TABLE unified_turns ADD COLUMN edit_version INTEGER NOT NULL DEFAULT 1")
+    if "source_updated_at" not in cols:
+        con.execute("ALTER TABLE unified_turns ADD COLUMN source_updated_at TEXT")
+
+    con.execute("CREATE INDEX IF NOT EXISTS idx_unified_source_message ON unified_turns(source, source_message_id)")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_unified_active_order ON unified_turns(source, session_id, status, ts)")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_unified_superseded_by ON unified_turns(superseded_by)")
 
 
 class UnifiedSyncChatHistory:
@@ -100,10 +141,14 @@ def sync_to_unified_ccc_turn(
     try:
         con.execute("PRAGMA journal_mode = WAL")
         con.executescript(SCHEMA_SQL)
+        _ensure_unified_turns_v2(con)
+        source_message_id = str(rec.get("id") or rec.get("ts") or datetime.now(timezone.utc).timestamp())
+        source_updated_at = rec.get("ts") or datetime.now(timezone.utc).astimezone().isoformat(timespec="milliseconds")
         con.execute(
             INSERT_SQL,
             {
                 "source": "ccc",
+                "source_message_id": source_message_id,
                 "role": role,
                 "text": str(rec.get("text") or ""),
                 "ts": rec.get("ts") or datetime.now(timezone.utc).astimezone().isoformat(timespec="milliseconds"),
@@ -116,6 +161,7 @@ def sync_to_unified_ccc_turn(
                 "duration_ms": None,
                 "first_token_ms": None,
                 "ccc_source": rec.get("source"),
+                "source_updated_at": source_updated_at,
             },
         )
         con.commit()
