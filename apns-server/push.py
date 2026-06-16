@@ -52,6 +52,7 @@ from token_store import TokenStore
 from device_token_store import DeviceTokenStore
 from task_queue import TaskQueue
 from chat_history import ChatHistory, EphemeralTaskBuffer
+from unified_sync import UnifiedSyncChatHistory
 from diary_stream import DiaryStream
 from group_chat import GroupChatStore, reload_agents_config as _reload_roster
 from calendar_store import CalendarStore, CATEGORIES, CATEGORY_LABELS
@@ -84,6 +85,7 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 logger = logging.getLogger("cc-apns-server")
+HIDDEN_TMUX_SESSIONS = {"ccc-push", "ccc-usage"}
 
 
 # P0-3: auto-generate and persist shared_secret if not configured
@@ -294,6 +296,30 @@ class ServerState:
         self.allowed_ips: list[str] = list(server_cfg.get("allowed_ips", []) or [])
         self.default_session: str = server_cfg.get("default_session", "cc")
 
+        # home-mcp integration
+        home_mcp_cfg = config.get('home_mcp', {})
+        self.home_mcp_enabled: bool = bool(home_mcp_cfg.get('enabled', False))
+        self.home_mcp_api_url: str = home_mcp_cfg.get('api_url', '').rstrip('/')
+        self.home_mcp_timeout: int = int(home_mcp_cfg.get('timeout_seconds', 120))
+        self.home_mcp_fallback_to_tmux: bool = bool(home_mcp_cfg.get('fallback_to_tmux', True))
+        key_file = home_mcp_cfg.get('api_key_file', '')
+        if key_file:
+            try:
+                self.home_mcp_api_key = Path(key_file).expanduser().read_text().strip()
+            except Exception:
+                self.home_mcp_api_key = ''
+        else:
+            self.home_mcp_api_key = home_mcp_cfg.get('api_key', '')
+        # end home-mcp
+
+        # unified history sidecar sync (disabled by default)
+        unified_cfg = config.get("unified_history", {})
+        self.unified_history_enabled: bool = bool(unified_cfg.get("enabled", False))
+        self.unified_history_db_path: str = unified_cfg.get(
+            "db_path",
+            "/var/lib/lumileoforever/unified/unified.db",
+        )
+
         if self.apns_enabled:
             self.jwt = APNsJWT(
                 p8_path=self.p8_path,
@@ -341,13 +367,17 @@ class ServerState:
 
         # chat history 持久化跟 token 同目录
         chat_history_path = Path(self.token_store_path).parent / "chat_history.jsonl"
-        self.chat = ChatHistory(chat_history_path)
+        base_chat = ChatHistory(chat_history_path)
+        self.chat = UnifiedSyncChatHistory(
+            base_chat,
+            enabled=self.unified_history_enabled,
+            db_path=self.unified_history_db_path,
+            session_id_provider=lambda: f"ccc:{(getattr(self, 'active_session', None) or self.default_session).strip()}",
+        )
         thinking_log_path = Path(
             server_cfg.get("thinking_log_path") or (HERE / "state" / "thinking_log.jsonl")
         )
         self.thinking = ThinkingStore(thinking_log_path)
-        # 终端 session 自定义顺序 (2026-05-26 build226). 用户在 iOS Settings 拖动调序后持久化这里。
-        self.session_order_path = HERE / "state" / "session_order.json"
         group_chat_path = Path(self.token_store_path).parent / "group_chat.jsonl"
         group_state_path = Path(self.token_store_path).parent / "group_state.json"
         self.group_chat = GroupChatStore(group_chat_path, group_state_path)
@@ -574,11 +604,11 @@ class PushHandler(BaseHTTPRequestHandler):
         if self.path == "/usage":
             self._handle_usage_overview()
             return
-        if self.path.startswith("/chat/history"):
-            self._handle_chat_history()
-            return
         if self.path.startswith("/v1/thinking"):
             self._handle_thinking_get()
+            return
+        if self.path.startswith("/chat/history"):
+            self._handle_chat_history()
             return
         if self.path == "/pet/state":
             self._handle_pet_state_get()
@@ -737,12 +767,6 @@ class PushHandler(BaseHTTPRequestHandler):
                 self._send_json(403, {"error": "remote_control disabled", "hint": "set allow_remote_control=true in config.toml"})
                 return
             self._handle_tmux_capture()
-            return
-        if self.path == "/tmux/sessions/order":
-            if not self.state.allow_remote_control:
-                self._send_json(403, {"error": "remote_control disabled"})
-                return
-            self._handle_tmux_sessions_order_get()
             return
         if self.path == "/tmux/sessions":
             if not self.state.allow_remote_control:
@@ -1078,12 +1102,6 @@ class PushHandler(BaseHTTPRequestHandler):
             self._handle_todos_add(body)
         elif self.path == "/todos/edit":
             self._handle_todos_edit(body)
-        elif self.path == "/tmux/sessions/order":
-            # build226: 持久化用户自定义 session 顺序
-            if not self.state.allow_remote_control:
-                self._send_json(403, {"error": "remote_control disabled"})
-                return
-            self._handle_tmux_sessions_order_set(body)
         elif self.path == "/tmux/send":
             # P0-2: direct tmux send-keys — remote control gate
             if not self.state.allow_remote_control:
@@ -1107,6 +1125,70 @@ class PushHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "not found"})
 
     # ---------- handlers ----------
+
+    def _handle_thinking_post(self, body: dict[str, Any]):
+        try:
+            record = self.state.thinking.append(
+                turn_id=body.get("turn_id", ""),
+                thinking=body.get("thinking", ""),
+                timestamp=body.get("timestamp"),
+                session_id=body.get("session_id"),
+            )
+        except ValueError as e:
+            self._send_json(400, {"error": str(e)})
+            return
+        # record is persisted; send the silent push asynchronously so the hook is not blocked.
+        tid = record["turn_id"]
+        threading.Thread(target=lambda: self._send_thinking_pending(tid), daemon=True).start()
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "record": record,
+                "thinking_pending": True,
+                "push": {"attempted": True, "async": True},
+            },
+        )
+
+    def _handle_thinking_get(self):
+        from urllib.parse import parse_qs, urlparse
+
+        query = parse_qs(urlparse(self.path).query)
+        turn_id = query.get("turn_id", [""])[0]
+        try:
+            limit = int(query.get("limit", ["50"])[0])
+        except (TypeError, ValueError):
+            limit = 50
+        records = self.state.thinking.read(turn_id=turn_id, limit=limit)
+        self._send_json(200, {"ok": True, "records": records, "count": len(records)})
+
+    def _send_thinking_pending(self, turn_id: str) -> dict[str, Any]:
+        if not self.state.apns_enabled or not self.state.notification_client:
+            return {"attempted": False, "reason": "apns disabled"}
+        device_tokens = self.state.device_tokens.all_tokens()
+        if not device_tokens:
+            return {"attempted": False, "reason": "no device tokens"}
+
+        payload = {
+            "aps": {"content-available": 1},
+            "thinking_pending": True,
+            "turn_id": turn_id,
+        }
+        results = []
+        for token in device_tokens:
+            try:
+                resp = self.state.notification_client.push(token, payload)
+                results.append({"token": token[:8], "status": resp.status, "ok": resp.ok})
+                if resp.status == 410 or (resp.status == 400 and "BadDeviceToken" in (resp.reason or "")):
+                    logger.info("device_token invalid (status=%d), removing token=%s...", resp.status, token[:8])
+                    self.state.device_tokens.remove(token)
+                elif not resp.ok:
+                    logger.warning("device push failed status=%d token=%s... reason=%s",
+                                   resp.status, token[:8], resp.reason)
+            except Exception as e:
+                logger.warning("device push exception token=%s...: %s", token[:8], e)
+                results.append({"token": token[:8], "error": str(e)})
+        return {"attempted": True, "count": len(results), "results": results}
 
     def _handle_register(self, body: dict[str, Any]):
         token = body.get("token")
@@ -1183,103 +1265,6 @@ class PushHandler(BaseHTTPRequestHandler):
                                    resp.status, token[:8], resp.reason)
             except Exception as e:
                 logger.warning("device push exception token=%s...: %s", token[:8], e)
-
-    def _handle_thinking_post(self, body: dict[str, Any]):
-        try:
-            record = self.state.thinking.append(
-                turn_id=body.get("turn_id", ""),
-                thinking=body.get("thinking", ""),
-                timestamp=body.get("timestamp"),
-                session_id=body.get("session_id"),
-            )
-        except ValueError as e:
-            self._send_json(400, {"error": str(e)})
-            return
-        # P2 (A1 cutover): record 已落盘. silent push 改异步发, 不阻塞 response —
-        # 之前同步发 push 会 hang 住 POST response 让 caller (stream runner) timeout。
-        tid = record["turn_id"]
-        threading.Thread(target=lambda: self._send_thinking_pending(tid), daemon=True).start()
-        self._send_json(
-            200,
-            {
-                "ok": True,
-                "record": record,
-                "thinking_pending": True,
-                "push": {"attempted": True, "async": True},
-            },
-        )
-
-    def _handle_thinking_get(self):
-        from urllib.parse import parse_qs, urlparse
-
-        query = parse_qs(urlparse(self.path).query)
-        turn_id = query.get("turn_id", [""])[0]
-        try:
-            limit = int(query.get("limit", ["50"])[0])
-        except (TypeError, ValueError):
-            limit = 50
-        records = self.state.thinking.read(turn_id=turn_id, limit=limit)
-        self._send_json(200, {"ok": True, "records": records, "count": len(records)})
-
-    def _send_thinking_pending(self, turn_id: str) -> dict[str, Any]:
-        if not self.state.apns_enabled or not self.state.notification_client:
-            return {"attempted": False, "reason": "apns disabled"}
-        device_tokens = self.state.device_tokens.all_tokens()
-        if not device_tokens:
-            return {"attempted": False, "reason": "no device tokens"}
-
-        payload = {
-            "aps": {"content-available": 1},
-            "thinking_pending": True,
-            "turn_id": turn_id,
-        }
-        results = []
-        for token in device_tokens:
-            try:
-                resp = self.state.notification_client.push_background_notification(
-                    push_token=token,
-                    payload=payload,
-                )
-                if resp.status == 410 or (
-                    resp.status == 400 and "BadDeviceToken" in (resp.reason or "")
-                ):
-                    logger.info(
-                        "device_token invalid (status=%d), removing token=%s...",
-                        resp.status,
-                        token[:8],
-                    )
-                    self.state.device_tokens.remove(token)
-                elif not resp.ok:
-                    logger.warning(
-                        "background push failed status=%d token=%s... reason=%s",
-                        resp.status,
-                        token[:8],
-                        resp.reason,
-                    )
-                results.append(
-                    {
-                        "token_prefix": token[:8] + "...",
-                        "status": resp.status,
-                        "ok": resp.ok,
-                        "reason": resp.reason,
-                    }
-                )
-            except Exception as e:
-                logger.warning("background push exception token=%s...: %s", token[:8], e)
-                results.append(
-                    {
-                        "token_prefix": token[:8] + "...",
-                        "status": 599,
-                        "ok": False,
-                        "reason": str(e),
-                    }
-                )
-        return {
-            "attempted": True,
-            "sent": sum(1 for item in results if item["ok"]),
-            "total": len(results),
-            "results": results,
-        }
 
     # ------------------------------------------------------------------
     # /diary/* — chain↔用户 chat-style journaling stream (OTS Diary tab)
@@ -2968,6 +2953,8 @@ class PushHandler(BaseHTTPRequestHandler):
             for line in result.stdout.strip().splitlines():
                 parts = line.split(":")
                 sid = parts[0] if parts else "?"
+                if sid in HIDDEN_TMUX_SESSIONS:
+                    continue
                 sessions.append({
                     "sid": sid,
                     "active": sid == self.state.active_session,
@@ -3206,26 +3193,10 @@ class PushHandler(BaseHTTPRequestHandler):
         except Exception as e:
             self._send_json(500, {"ok": False, "error": str(e)})
 
-    def _handle_chat_send(self, body: dict[str, Any]):
-        """iPhone 发消息进来 → 写 user 条 + 调 bus_send.py 注入主 session"""
-        text = body.get("text", "").strip()
-        quoted_ts = body.get("quoted_ts") or None
-        location = body.get("location") or None
-        if not text and not location:
-            self._send_json(400, {"error": "text or location required"})
-            return
-        # 写 user 历史
-        rec = self.state.chat.append(
-            role="user",
-            text=text,
-            source="ios-app",
-            quoted_ts=quoted_ts,
-            location=location,
-        )
-        # 包 quote 进注入文本 (主 session 收到 channel tag 内含 quote 上下文 + 时间戳跟 wechat 一致)
+    def _build_injected_text(self, text: str, rec: dict[str, Any]) -> str:
+        """Build the injected text string for tmux (extracted from _handle_chat_send)."""
         from datetime import datetime as _dt
         ts_prefix = "[" + _dt.now().strftime("%Y-%m-%d %H:%M:%S") + "]"
-        # TTS 模式 hint — 让 chain 看到自动带标点
         tts_hint = ""
         if self.state.settings.get("tts_enabled"):
             tts_hint = "[语音模式 这一条带标点回复]\n"
@@ -3243,24 +3214,179 @@ class PushHandler(BaseHTTPRequestHandler):
                 injected = f"{ts_prefix} {tts_hint}[引用 \"{rec['quoted_text']}\"]\n{loc_str}"
                 if text:
                     injected = f"{injected}\n{text}"
-        # set typing — Cc 收到 message 在 thinking
+        return injected
+
+    def _push_assistant_async(self, push_text: str):
+        """Push assistant reply via Live Activity + notification banner (async thread).
+        Copied from _handle_chat_append _async_side_effects closure."""
+        push_text_snap = push_text
+        active_tokens_snapshot = self.state.tokens.all_active()
+        snap_tasks = self.state.tasks.snapshot() if active_tokens_snapshot else None
+
+        def _do_push():
+            try:
+                if active_tokens_snapshot and self.state.apns_enabled:
+                    cs: dict[str, Any] = {
+                        "status": "spoke",
+                        "lastMessagePreview": push_text_snap[:200],
+                        "sourceChannel": "iPhone",
+                        "unreadCount": 0,
+                    }
+                    active_task = (snap_tasks or {}).get("active")
+                    if active_task:
+                        total = max(int(active_task["total"]), 1)
+                        current = int(active_task["current"])
+                        cs["taskTitle"] = active_task["title"]
+                        cs["taskCurrent"] = current
+                        cs["taskTotal"] = total
+                        cs["taskProgress"] = current / total
+                        if active_task.get("step"):
+                            cs["taskStep"] = str(active_task["step"])[:80]
+                    push_kwargs: dict[str, Any] = {"event": "update", "content_state": cs}
+                    if push_text_snap:
+                        push_kwargs["alert_title"] = self.state.device_tokens.default_ai_name()
+                        push_kwargs["alert_body"] = push_text_snap[:120]
+                    for tok in active_tokens_snapshot:
+                        try:
+                            self.state.client.push_live_activity(
+                                push_token=tok.token,
+                                **push_kwargs,
+                            )
+                        except Exception:
+                            pass
+                if push_text_snap and not push_text_snap.startswith("[op]"):
+                    self._send_chat_notification(
+                        self.state.device_tokens.default_ai_name(),
+                        push_text_snap[:80],
+                    )
+            except Exception as e:
+                logger.exception("async push error: %s", e)
+
+        threading.Thread(target=_do_push, daemon=True).start()
+
+    def _run_home_mcp_chat_async(self, injected: str, user_rec: dict[str, Any]):
+        """Background thread: call home-mcp SSE with injected text (quote/location/TTS),
+        write assistant, push APNs. On failure, fallback to tmux inject."""
+        import httpx
+
+        payload = {"session_id": self.state.active_session, "message": injected}
+        assistant_reply = ""
+        done_session_id = None
+
+        try:
+            with httpx.Client(timeout=self.state.home_mcp_timeout) as client:
+                with client.stream(
+                    "POST",
+                    f"{self.state.home_mcp_api_url}/chat/send",
+                    json=payload,
+                    headers={
+                        "Authorization": f"Bearer {self.state.home_mcp_api_key}",
+                        "Content-Type": "application/json",
+                        "Accept": "text/event-stream",
+                    },
+                ) as response:
+                    if response.status_code != 200:
+                        raise Exception(f"home-mcp HTTP {response.status_code}")
+
+                    for line in response.iter_lines():
+                        if not line.startswith("data: "):
+                            continue
+                        data = json.loads(line[6:])
+                        ev_type = data.get("type")
+
+                        if ev_type == "text":
+                            assistant_reply += data.get("text", "")
+                        elif ev_type == "done":
+                            done_session_id = data.get("session_id")
+                            if done_session_id:
+                                self.state.active_session = done_session_id
+                                _persist_active_session(self.state)
+                            break
+                        elif ev_type == "error":
+                            raise Exception(data.get("error", "home-mcp SSE error"))
+
+            if assistant_reply.strip():
+                if assistant_reply.strip() == ".":
+                    self.state.typing_state = {"is_typing": False, "since": None}
+                    return  # keepalive ping, no push, no history
+                assistant_rec = self.state.chat.append(
+                    role="assistant",
+                    text=assistant_reply,
+                    source="home-mcp",
+                )
+                self.state.typing_state = {"is_typing": False, "since": assistant_rec["ts"]}
+                self._push_assistant_async(assistant_reply)
+            else:
+                # empty reply — clear typing so iOS doesn't spin forever
+                self.state.typing_state = {"is_typing": False, "since": None}
+
+        except Exception as e:
+            logger.error("home-mcp async failed: %s", e)
+            tmux_fallback_ok = False
+            if self.state.home_mcp_fallback_to_tmux:
+                logger.warning("falling back to tmux inject for: %s", injected[:80])
+                try:
+                    target = (self.state.active_session or self.state.default_session).strip()
+                    ok, err = self._inject_to_session(target, injected, source="ios-app", sender="iphone")
+                    if not ok:
+                        logger.error("tmux fallback inject failed: %s", err)
+                    else:
+                        tmux_fallback_ok = True
+                except Exception as fe:
+                    logger.exception("tmux fallback also failed: %s", fe)
+            if not tmux_fallback_ok:
+                # only close typing if we are NOT handing off to the tmux stop-hook
+                self.state.typing_state = {"is_typing": False, "since": None}
+
+    def _handle_chat_send(self, body: dict[str, Any]):
+        """iPhone sends message -> write user record, then dispatch to home-mcp or tmux."""
+        text = body.get("text", "").strip()
+        quoted_ts = body.get("quoted_ts") or None
+        location = body.get("location") or None
+        if not text and not location:
+            self._send_json(400, {"error": "text or location required"})
+            return
+        # write user history (shared by both paths)
+        rec = self.state.chat.append(
+            role="user",
+            text=text,
+            source="ios-app",
+            quoted_ts=quoted_ts,
+            location=location,
+        )
         self.state.typing_state = {"is_typing": True, "since": rec["ts"]}
-        # 注入文本到 active tmux session
-        # 2026-05-14 build 200 — 不依赖 ~/scripts/bus_send.py (Opia 内部 file, ccc 公开版用户没有)
-        # 如果 bus_send.py 存在 用它走 bus dispatcher 路由 (Opia 内部多 agent 协调用)
-        # 不存在 fallback 直接 tmux paste-buffer + send-keys 注入 (ccc 公开版默认走这条)
+
+        # pre-seed dedup cache so UserPromptSubmit hook's /chat/append is deduplicated
+        _dedup = getattr(type(self), "_chat_append_dedupe_cache", None)
+        if _dedup is None:
+            _dedup = {}
+            type(self)._chat_append_dedupe_cache = _dedup
+        _dedup[f"user|{text[:200]}|||"] = (time.time(), rec)
+
+        # build injected text once (quote / location / TTS hint)
+        injected = self._build_injected_text(text, rec)
+
+        # --- home-mcp path (async background thread) ---
+        if self.state.home_mcp_enabled:
+            threading.Thread(
+                target=self._run_home_mcp_chat_async,
+                args=(injected, rec),
+                daemon=True,
+            ).start()
+            self._send_json(200, {"ok": True, "record": rec, "mode": "home-mcp"})
+            return
+
+        # --- original tmux path ---
         target_session = (self.state.active_session or self.state.default_session).strip()
         ok, err = self._inject_to_session(target_session, injected, source="ios-app", sender="iphone")
         if not ok:
-            # 注入失败 (target session 不存在 / tmux 没装 / bus_send crash 等). 用 502 surface
-            # 给客户端 不再 silent 200 — 否则 ccc app 显示发送成功但 chain 根本收不到.
             self._send_json(502, {
                 "ok": False,
                 "error": f"inject to tmux session '{target_session}' failed: {err}",
                 "record": rec,
             })
             return
-        self._send_json(200, {"ok": True, "record": rec})
+        self._send_json(200, {"ok": True, "record": rec, "mode": "tmux"})
 
     def _inject_to_session(self, session: str, text: str, source: str = "ios-app", sender: str = "iphone"):
         """Inject text into target tmux session. Returns (success, error_msg).
@@ -3654,7 +3780,8 @@ class PushHandler(BaseHTTPRequestHandler):
             if client_msg_id:
                 cache_key = f"cmid:{client_msg_id}"
             else:
-                cache_key = f"{role}|{text[:200]}|{body.get('source', '')}|{attachment_url or ''}|{attachment_filename or ''}"
+                src = "" if role == "user" else body.get('source', '')
+                cache_key = f"{role}|{text[:200]}|{src}|{attachment_url or ''}|{attachment_filename or ''}"
             entry = cache.get(cache_key)
             last_ts = entry[0] if isinstance(entry, tuple) else (entry or 0)
             if now_ts - last_ts < 60.0:
@@ -3705,13 +3832,9 @@ class PushHandler(BaseHTTPRequestHandler):
         if metadata and not isinstance(metadata, dict):
             metadata = None
 
-        # Phase 3 (thinking-stream-render): assistant ios_reply 落记录时生成 turn_id,
-        # 透传给 iOS (经 /chat/poll new_records 的 top-level turn_id) 跟 chain hook
-        # (POST /v1/thinking?turn_id=<id> 时用同一 id 对齐). 客户端可带 turn_id 复用.
-        reply_turn_id = None
-        if role == "assistant":
-            import uuid as _uuid_turn
-            reply_turn_id = (body.get("turn_id") or "").strip() or _uuid_turn.uuid4().hex
+        turn_id = body.get("turn_id") or None
+        if role == "assistant" and not turn_id:
+            turn_id = f"assistant-{int(time.time() * 1000)}"
 
         rec = self.state.chat.append(
             role=role,
@@ -3721,7 +3844,7 @@ class PushHandler(BaseHTTPRequestHandler):
             attachment_type=attachment_type,
             attachment_filename=attachment_filename,
             metadata=metadata,
-            turn_id=reply_turn_id,
+            turn_id=turn_id,
         )
 
         # move 成功 append 后缓存 client_msg_id (LRU 100)
@@ -3824,7 +3947,7 @@ class PushHandler(BaseHTTPRequestHandler):
         # 立刻 ACK
         _ack_ms = int((time.time() - _req_t0) * 1000)
         print(f"chat_append_ms={_ack_ms} dedupe_hit=0 role={role}", file=sys.stderr, flush=True)
-        self._send_json(200, {"ok": True, "record": rec, "turn_id": reply_turn_id})
+        self._send_json(200, {"ok": True, "record": rec})
 
         # ACK 之后再起异步线程做 APNs / notification 不影响 client 5s timeout
         threading.Thread(target=_async_side_effects, daemon=True).start()
@@ -4389,27 +4512,6 @@ class PushHandler(BaseHTTPRequestHandler):
 
     # ---------- tmux 终端 endpoints ----------
 
-    def _read_session_order(self) -> list:
-        """读用户保存的 session 顺序 (list[str])。无 / 坏文件返回 []。"""
-        try:
-            p = self.state.session_order_path
-            if p.exists():
-                data = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(data, list):
-                    return [s for s in data if isinstance(s, str)]
-        except Exception:
-            pass
-        return []
-
-    def _apply_session_order(self, sessions: list) -> list:
-        """按 saved order 重排: saved 里有的按 saved 顺序在前 (且当前真存在), 其余按 tmux 原序排尾。"""
-        saved = self._read_session_order()
-        present = set(sessions)
-        ordered = [s for s in saved if s in present]
-        ordered_set = set(ordered)
-        tail = [s for s in sessions if s not in ordered_set]  # saved 没覆盖的新 session 排尾保 tmux 原序
-        return ordered + tail
-
     def _handle_tmux_sessions(self):
         try:
             result = subprocess.run(
@@ -4417,24 +4519,8 @@ class PushHandler(BaseHTTPRequestHandler):
                 capture_output=True, text=True, timeout=3
             )
             sessions = [s.strip() for s in result.stdout.split("\n") if s.strip()]
-            sessions = self._apply_session_order(sessions)
+            sessions = [s for s in sessions if s not in HIDDEN_TMUX_SESSIONS]
             self._send_json(200, {"ok": True, "sessions": sessions})
-        except Exception as e:
-            self._send_json(500, {"error": str(e)})
-
-    def _handle_tmux_sessions_order_get(self):
-        self._send_json(200, {"ok": True, "order": self._read_session_order()})
-
-    def _handle_tmux_sessions_order_set(self, body: dict[str, Any]):
-        order = body.get("order")
-        if not isinstance(order, list) or not all(isinstance(s, str) for s in order):
-            self._send_json(400, {"error": "order must be a list of strings"})
-            return
-        try:
-            p = self.state.session_order_path
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(json.dumps(order, ensure_ascii=False, indent=2), encoding="utf-8")
-            self._send_json(200, {"ok": True, "order": order})
         except Exception as e:
             self._send_json(500, {"error": str(e)})
 
@@ -4442,6 +4528,8 @@ class PushHandler(BaseHTTPRequestHandler):
         from urllib.parse import urlparse, parse_qs
         qs = parse_qs(urlparse(self.path).query)
         session = qs.get("session", [self.state.default_session])[0]
+        if session in HIDDEN_TMUX_SESSIONS:
+            session = self.state.default_session
         try:
             lines = int(qs.get("lines", ["120"])[0])
         except Exception:
@@ -4467,6 +4555,8 @@ class PushHandler(BaseHTTPRequestHandler):
         # 兜底 body 没传 session 时走当前 active_session 而不是写死 opia
         # (build 199 fix: /switch 后 iOS 没传 session 字段也能 follow active)
         session = body.get("session") or self.state.active_session or self.state.default_session
+        if session in HIDDEN_TMUX_SESSIONS:
+            session = self.state.default_session
         enter = bool(body.get("enter", True))
         # 2026-05-19 新增 key 字段: 真发特殊键 (Escape / Up / Down / Enter / Tab / C-c)
         # 跟 keys (文本) 区分 — keys 走 paste-buffer 文本注入 / key 走 send-keys 键名
