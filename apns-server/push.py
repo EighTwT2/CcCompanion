@@ -52,6 +52,7 @@ from token_store import TokenStore
 from device_token_store import DeviceTokenStore
 from task_queue import TaskQueue
 from chat_history import ChatHistory, EphemeralTaskBuffer
+from unified_sync import UnifiedSyncChatHistory
 from diary_stream import DiaryStream
 from group_chat import GroupChatStore, reload_agents_config as _reload_roster
 from calendar_store import CalendarStore, CATEGORIES, CATEGORY_LABELS
@@ -309,6 +310,14 @@ class ServerState:
             self.home_mcp_api_key = home_mcp_cfg.get('api_key', '')
         # end home-mcp
 
+        # unified history sidecar sync (disabled by default)
+        unified_cfg = config.get("unified_history", {})
+        self.unified_history_enabled: bool = bool(unified_cfg.get("enabled", False))
+        self.unified_history_db_path: str = unified_cfg.get(
+            "db_path",
+            "/var/lib/lumileoforever/unified/unified.db",
+        )
+
         if self.apns_enabled:
             self.jwt = APNsJWT(
                 p8_path=self.p8_path,
@@ -356,7 +365,13 @@ class ServerState:
 
         # chat history 持久化跟 token 同目录
         chat_history_path = Path(self.token_store_path).parent / "chat_history.jsonl"
-        self.chat = ChatHistory(chat_history_path)
+        base_chat = ChatHistory(chat_history_path)
+        self.chat = UnifiedSyncChatHistory(
+            base_chat,
+            enabled=self.unified_history_enabled,
+            db_path=self.unified_history_db_path,
+            session_id_provider=lambda: f"ccc:{(getattr(self, 'active_session', None) or self.default_session).strip()}",
+        )
         group_chat_path = Path(self.token_store_path).parent / "group_chat.jsonl"
         group_state_path = Path(self.token_store_path).parent / "group_state.json"
         self.group_chat = GroupChatStore(group_chat_path, group_state_path)
@@ -3263,6 +3278,13 @@ class PushHandler(BaseHTTPRequestHandler):
         )
         self.state.typing_state = {"is_typing": True, "since": rec["ts"]}
 
+        # pre-seed dedup cache so UserPromptSubmit hook's /chat/append is deduplicated
+        _dedup = getattr(type(self), "_chat_append_dedupe_cache", None)
+        if _dedup is None:
+            _dedup = {}
+            type(self)._chat_append_dedupe_cache = _dedup
+        _dedup[f"user|{text[:200]}|||"] = (time.time(), rec)
+
         # build injected text once (quote / location / TTS hint)
         injected = self._build_injected_text(text, rec)
 
@@ -3680,7 +3702,8 @@ class PushHandler(BaseHTTPRequestHandler):
             if client_msg_id:
                 cache_key = f"cmid:{client_msg_id}"
             else:
-                cache_key = f"{role}|{text[:200]}|{body.get('source', '')}|{attachment_url or ''}|{attachment_filename or ''}"
+                src = "" if role == "user" else body.get('source', '')
+                cache_key = f"{role}|{text[:200]}|{src}|{attachment_url or ''}|{attachment_filename or ''}"
             entry = cache.get(cache_key)
             last_ts = entry[0] if isinstance(entry, tuple) else (entry or 0)
             if now_ts - last_ts < 60.0:

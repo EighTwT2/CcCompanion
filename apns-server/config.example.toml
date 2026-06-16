@@ -82,3 +82,11 @@ fallback_to_tmux = true
 
 # HTTP timeout in seconds (model responses may take a while).
 timeout_seconds = 120
+
+[unified_history]
+# Sidecar-only sync to the shared unified history bus.
+# Default off. Does not affect tmux, transcript, prompt, or chat_history.jsonl.
+enabled = false
+
+# Shared SQLite path. Parent directory must be writable by the CCC process.
+db_path = "/var/lib/lumileoforever/unified/unified.db"
